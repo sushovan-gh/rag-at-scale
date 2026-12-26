@@ -1,0 +1,20 @@
+{
+  "scale": 1000,
+  "limit": 1000,
+  "results": [
+    {
+      "batch_size": 1,
+      "num_texts": 1000,
+      "total_seconds": 668.41,
+      "seconds_per_doc": 0.6684,
+      "docs_per_second": 1.5
+    },
+    {
+      "batch_size": 32,
+      "num_texts": 1000,
+      "total_seconds": 546.59,
+      "seconds_per_doc": 0.5466,
+      "docs_per_second": 1.83
+    }
+  ]
+}
