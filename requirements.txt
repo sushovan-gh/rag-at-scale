@@ -1,0 +1,11 @@
+# Pinned minimal dependencies for 01-rag-at-scale (Python 3.13 compatible)
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+qdrant-client==1.12.2
+httpx==0.28.1
+pypdf==5.1.0
+numpy==2.2.1
+matplotlib==3.10.0
+tiktoken==0.8.0
+pytest==8.3.4
