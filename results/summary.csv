@@ -1,3 +1,4 @@
 scale,strategy,num_chunks,ingest_time_s,num_answerable,num_unanswerable,recall_at_5,answer_accuracy_exact,answer_accuracy_judge,refusal_accuracy,hallucination_rate,retrieval_p50_ms,retrieval_p95_ms,e2e_p50_ms,e2e_p95_ms,hardware
 100,fixed,100,67.48,40,10,1.0,1.0,0.975,1.0,0.0,599.11,1239.76,65712.46,173574.3,"CPU-only (8-core Xeon, 15 GB RAM, no GPU)"
 1000,fixed,1000,733.15,40,10,0.975,0.975,0.975,1.0,0.0,311.27,1216.16,51051.57,65182.59,"CPU-only (8-core Xeon, 15 GB RAM, no GPU)"
+5000,fixed,5000,3094.44,40,10,0.9,0.9,0.875,1.0,0.0,635.08,1216.51,59907.08,80776.07,"CPU-only (8-core Xeon, 15 GB RAM, no GPU)"
