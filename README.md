@@ -21,7 +21,7 @@ flowchart LR
     USER --> EMB2[Ollama nomic-embed-text]
     ACL --> QDRANT
     EMB2 --> QDRANT
-    QDRANT --> CTX[Top-5 Authorized Chunks]
+    QDRANT --> CTX[Top-5 Authorized Chunks<br/>Optional Hybrid Rerank k=50]
     CTX --> LLM[Ollama qwen2.5:7b-instruct<br/>Strict Refusal System Prompt]
     LLM --> OUT[Cited Answer or Exact Refusal]
 ```
@@ -29,17 +29,33 @@ flowchart LR
 ## Hardware & Measurement Note
 
 - **Host:** CPU-only Linux host (8-core Xeon, 15 GB RAM, no GPU).
-- **Contention caveat:** An unrelated background process on the shared host used ~1 CPU core during these runs; all latency and ingest numbers are raw, unmodified CPU measurements under that load.
-- **Chunking comparison scope:** Because full 50-question CPU evaluation takes ~50–60 minutes per scale (plus ~52 minutes for 5,000-doc ingest), `fixed` chunking is benchmarked across all three scales (100 / 1,000 / 5,000 docs), and `semantic` vs. `fixed` chunking is compared head-to-head at 1,000 docs.
+- **Contention caveat:** An unrelated background process on the shared host used ~1 CPU core during these runs; all latency and ingest timings are raw, unmodified CPU measurements under that load.
+- **Evaluation scope:** Full 50-question end-to-end evaluation (40 answerable + 10 unanswerable, with local `qwen2.5:7b-instruct` generation and LLM-as-judge) was run at 100, 1,000, and 5,000 documents for `fixed` chunking. Because semantic chunking at 1,000 docs alone required 56.6 minutes of CPU ingestion (9,040 chunks), `semantic` vs. `fixed` chunking was compared head-to-head on retrieval-only Recall@5, chunk count, ingest time, and retrieval latency at 1,000 docs.
 
 ## Benchmark Results (CPU-Only)
 
-| Documents | Chunking | Chunks | Ingest (s) | Recall@5 | Exact Acc | Qwen Judge Acc | Refusal Acc | Hallucination Rate | Retrieval p95 (ms) | E2E p95 (s) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 100 | fixed | 100 | 67.5 | 100.0% | 100.0% | 97.5% | 100.0% | 0.0% | 1239.8 | 173.6 |
-| 1,000 | fixed | 1,000 | 733.2 | 97.5% | 97.5% | 97.5% | 100.0% | 0.0% | 1216.2 | 65.2 |
-| 5,000 | fixed | 5,000 | 3094.4 | _TBD — 5k QA running_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 1,000 | semantic | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+### Scale Curve — Fixed 512-Token Chunking (50 Questions per Scale)
+
+Source: [`results/summary.csv`](./results/summary.csv)
+
+| Documents | Chunks | Ingest (s) | Recall@5 | Exact Acc | Qwen Judge Acc | Refusal Acc | Hallucination Rate | Retrieval p50 / p95 (ms) | E2E p50 / p95 (s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 100 | 67.5 | 100.0% | 100.0% | 97.5% | 100.0% | 0.0% | 599.1 / 1239.8 | 65.7 / 173.6 |
+| 1,000 | 1,000 | 733.2 | 97.5% | 97.5% | 97.5% | 100.0% | 0.0% | 311.3 / 1216.2 | 51.1 / 65.2 |
+| 5,000 | 5,000 | 3094.4 | 90.0% | 90.0% | 87.5% | 100.0% | 0.0% | 635.1 / 1216.5 | 59.9 / 80.8 |
+
+*Note on the 2.5pp gap between Exact Acc and Qwen Judge Acc at 100 and 5,000 docs: the local 7B judge occasionally marked a verbatim-correct answer as FAIL for including extra context from the source document — illustrating why pairing deterministic exact-match with an LLM judge is essential.*
+
+### Fixed vs. Semantic Chunking at 1,000 Documents (Retrieval-Only, 40 Answerable Qs)
+
+Source: [`results/chunking_comparison_1000.csv`](./results/chunking_comparison_1000.csv)
+
+| Strategy | Chunks | Avg Chunks / Doc | Ingest Time (s) | Dense Recall@5 | Hybrid (k=50) Recall@5 | Retrieval p50 / p95 (ms) |
+| --- | --- | --- | --- | --- | --- | --- |
+| fixed (512 tok) | 1,000 | 1.00 | 733.2 | 97.5% (39/40) | 100.0% (40/40) | 57.7 / 924.8 |
+| semantic (sim >= 0.75) | 9,040 | 9.04 | 3396.8 | 100.0% (40/40) | 100.0% (40/40) | 93.1 / 961.7 |
+
+**Takeaway:** Semantic chunking eliminated dense-embedding dilution (`97.5% -> 100.0%` dense Recall@5) by isolating facts into focused sentence-level chunks, but cost **4.6x longer CPU ingest** (`733.2s -> 3396.8s`) and **9.0x more vectors** (`1,000 -> 9,040`). Pairing fixed 512-token chunking with lightweight hybrid lexical+dense reranking achieved the same `100.0%` Recall@5 without the ingest or storage overhead.
 
 ### Charts
 
@@ -47,22 +63,36 @@ flowchart LR
 
 ![Retrieval and End-to-End Latency vs. Document Scale](./results/latency_vs_scale.png)
 
-All raw CSVs and metadata are stored in [`./results`](./results).
+All raw CSVs, diagnostic JSONs, and metadata are stored in [`./results`](./results).
 
 ## What Broke at Scale & How I Fixed It
 
-### 1. CPU Generation Hit HTTP 180s Timeout (`httpx.ReadTimeout`)
-- **What broke:** With top-5 chunks (~1,800 prompt tokens) on CPU-only `qwen2.5:7b-instruct`, end-to-end generation spiked past the initial `180s` HTTP client timeout and crashed the evaluation mid-run (even on the 100-doc corpus, p95 E2E reached `173.6s`). In addition, using a smaller `num_ctx` (512) for the LLM judge than for generation (2048) forced Ollama to reload the KV cache between calls (~17.9s judge latency).
-- **Fix:** Raised `RAG_HTTP_TIMEOUT_S` default to `600s`, capped generation output with `num_predict=64` and a concise one-sentence instruction, and kept `num_ctx=2048` uniform across generation and judging.
-- **Measured result:** Zero timeout crashes across full 50-question runs; at 1,000 docs, E2E p50 dropped to `51.1s` and E2E p95 dropped to `65.2s` (down from `173.6s` p95 at 100 docs).
+Every before/after number below was measured directly on this CPU-only host:
 
-### 2. Linear CPU Ingestion Bottleneck (67.5s -> 733.2s -> 3,094.4s)
-- **What broke:** Embedding 100 / 1,000 / 5,000 documents with `nomic-embed-text` on CPU scaled linearly: `67.5s` (100 docs) -> `733.2s` (1k docs) -> `3,094.4s` (~51.6 min for 5k docs), making unbatched or repeated re-indexing painful.
-- **Fix & measurement:** _TBD — running ingest-only batching benchmark (`batch_size` 1 vs. 32 vs. 64) on 1k docs after 5k QA completes._
+### 1. Dense-Only Recall@5 Dropped 10pp at 5,000 Docs (`100.0% -> 90.0%`)
+- **What broke:** Recall@5 fell from `100.0%` (40/40 at 100 docs) to `97.5%` (39/40 at 1k) to `90.0%` (36/40 at 5k). All 4 misses at 5,000 docs (`q_23`, `q_27`, `q_31`, `q_39`) were firmware-protocol queries (`PRJ-1374`, `PRJ-1442`, `PRJ-1510`, `PRJ-1646`). Because every document included boilerplate prose mentioning `"firmware rollouts"`, near-duplicate distractors from the same company pushed the gold documents down to dense ranks **7, 21, 23, and 26**. Notably, the refusal prompt still held **0.0% hallucination** — when the gold doc missed top-5, the model refused cleanly instead of guessing.
+- **Fix:** Added two-stage hybrid retrieval in `src/rag/retrieve.py` (`rerank_candidates=50`) that fetches top-50 ACL-filtered candidates from Qdrant and blends cosine similarity with exact lexical overlap (up-weighting alphanumeric IDs like `PRJ-1510`).
+- **Before vs. After (5,000 docs, [`results/scale_diagnostics_fixed_5000.json`](./results/scale_diagnostics_fixed_5000.json)):**
+  - **Recall@5:** `90.0% (36/40)` -> **`100.0% (40/40)`** (+10.0pp; recovered all 4 missed queries)
+  - **Qdrant search + rerank latency:** p50 `2.46 ms -> 5.31 ms`, p95 `2.90 ms -> 6.59 ms` (+3.69 ms overhead, negligible next to ~300 ms CPU query embedding)
 
-### 3. Dense-Only Recall@5 Dilution on Exact Identifiers
-- **What broke:** At 1,000 docs, Recall@5 slipped from `100.0%` (40/40) to `97.5%` (39/40): query `q_31` (asking for `Cobalt Freight` firmware protocol on `PRJ-1510`, gold doc `doc_0031`) retrieved 5 other `Cobalt Freight` documents (`doc_0951, doc_0471, doc_0311, doc_0011, doc_0791`) because boilerplate prose diluted the single needle sentence in dense embeddings. Notably, the generator refused cleanly (`0.0%` hallucination) rather than guessing.
-- **Fix & measurement:** _TBD — running two-stage hybrid lexical+dense reranking (`top-20 -> rerank -> top-5`) and Qdrant payload-index pre-filter benchmark on the 5k collection after 5k QA completes._
+### 2. Unindexed ACL Pre-Filters Slowed Qdrant Search 2x at 5,000 Docs
+- **What broke:** Enforcing document-level ACLs (`allowed_users` contains `alice` or `bob`) without a Qdrant payload index forced linear payload scanning during vector search.
+- **Fix:** Created explicit `KEYWORD` payload indexes on `allowed_users` and `doc_id` in `QdrantStore._create_payload_indexes()`.
+- **Before vs. After (5,000 docs, 50 ACL-filtered queries, [`results/scale_diagnostics_fixed_5000.json`](./results/scale_diagnostics_fixed_5000.json)):**
+  - **Filtered search latency:** p50 `4.68 ms -> 2.37 ms`, p95 `5.49 ms -> 2.71 ms` (**2.03x faster**)
+
+### 3. Linear CPU Ingestion Growth (`67.5s -> 733.2s -> 3,094.4s`)
+- **What broke:** Embedding 100 / 1,000 / 5,000 documents with `nomic-embed-text` on CPU scaled linearly up to **51.6 minutes** at 5,000 docs.
+- **Fix:** Batched embedding requests through Ollama's `/api/embed` list endpoint (`batch_size=32`) instead of one document per HTTP request.
+- **Before vs. After (1,000 docs ingest-only, [`results/ingest_batching_benchmark.json`](./results/ingest_batching_benchmark.json)):**
+  - **`batch_size=1`:** `668.41 s` (`0.668 s/doc`, `1.50 docs/s`)
+  - **`batch_size=32`:** `546.59 s` (`0.547 s/doc`, `1.83 docs/s`) — **18.2% faster** (saves ~2 min per 1k docs / ~10 min at 5k docs). Remaining time is pure CPU matrix compute inside `nomic-embed-text`.
+
+### 4. CPU Generation Hit HTTP 180s Timeout (`httpx.ReadTimeout`)
+- **What broke:** With top-5 chunks (~1,800 prompt tokens) on CPU-only `qwen2.5:7b-instruct`, generation spiked past the initial `180s` client timeout and crashed mid-run (100-doc E2E p95 reached `173.6s`). Using a different `num_ctx` for judging (512) vs. generation (2048) also triggered Ollama KV-cache reloads (~17.9s per judge call).
+- **Fix:** Raised `RAG_HTTP_TIMEOUT_S` default to `600s`, capped decode length with `num_predict=64` + a concise one-sentence prompt, kept `num_ctx=2048` uniform across generation and judging, and added incremental per-question CSV persistence + `--resume` to `evaluate.py`.
+- **Before vs. After:** Eliminated all timeout crashes across 150 evaluated questions; E2E p95 stabilized at `65.2s` (1k) and `80.8s` (5k), down from `173.6s` at 100 docs.
 
 ## How to Run Locally
 
@@ -101,15 +131,20 @@ python scripts/generate_dataset.py
 pytest -v tests/test_acl.py
 ```
 
-### 6. Run the scale evaluation benchmark
+### 6. Run the scale evaluation & diagnostic scripts
 
 ```bash
-# Quick smoke run (100 docs, fixed chunking, 5 questions):
-python scripts/evaluate.py --scales 100 --strategies fixed --limit 5
-
-# Full benchmark across scales with incremental persistence and resume:
+# Full scale benchmark (resumable, writes CSVs + PNG charts to results/):
 python scripts/evaluate.py --scales 100 1000 5000 --strategies fixed --merge-existing --resume
-python scripts/evaluate.py --scales 1000 --strategies semantic --merge-existing --resume
+
+# Retrieval-only fixed vs. semantic chunking comparison at 1,000 docs:
+python scripts/compare_chunking.py --scale 1000
+
+# Before/after payload-index and hybrid-reranking diagnostics at 5,000 docs:
+python scripts/scale_diagnostics.py --scale 5000 --strategy fixed --candidate-k 50
+
+# Ingest-only embedding batching benchmark (batch 1 vs 32) at 1,000 docs:
+python scripts/benchmark_ingest_batching.py --scale 1000 --limit 1000 --batch-sizes 1 32
 ```
 
 ### 7. Optional: Run the FastAPI service
