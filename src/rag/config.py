@@ -32,7 +32,7 @@ class Settings:
     top_k: int = 5
     embed_batch_size: int = 32
     upsert_batch_size: int = 64
-    http_timeout_s: float = 180.0
+    http_timeout_s: float = 600.0
 
 
 def get_settings() -> Settings:
@@ -57,5 +57,5 @@ def get_settings() -> Settings:
         top_k=int(os.getenv("RAG_TOP_K", "5")),
         embed_batch_size=int(os.getenv("RAG_EMBED_BATCH_SIZE", "32")),
         upsert_batch_size=int(os.getenv("RAG_UPSERT_BATCH_SIZE", "64")),
-        http_timeout_s=float(os.getenv("RAG_HTTP_TIMEOUT_S", "180.0")),
+        http_timeout_s=float(os.getenv("RAG_HTTP_TIMEOUT_S", "600.0")),
     )

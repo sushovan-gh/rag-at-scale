@@ -2,8 +2,11 @@
 """Benchmark RAG retrieval, answer accuracy, refusal accuracy, and latency at scale.
 
 Runs across document scales (100 / 1,000 / 5,000) and chunking strategies
-(fixed 512-token vs. semantic), saving real metrics to `results/` as CSV + PNG
+(fixed 512-token vs. semantic), saving real metrics to results/ as CSV + PNG
 charts alongside hardware metadata. Never fabricates numbers.
+
+Supports incremental per-question CSV writing and --resume so long CPU-only
+runs never lose completed work if interrupted.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import platform
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -84,6 +87,10 @@ class SummaryRow:
     hardware: str
 
 
+QUESTION_FIELDNAMES = [f.name for f in fields(QuestionEvalRow)]
+SUMMARY_FIELDNAMES = [f.name for f in fields(SummaryRow)]
+
+
 def normalize_text(text: str) -> str:
     """Lowercase and collapse whitespace noise for exact/contains match."""
     cleaned = text.lower().strip()
@@ -132,10 +139,95 @@ def load_qa_pairs(jsonl_path: Path, limit: int | None = None) -> list[dict[str, 
     return pairs
 
 
+def _opt_int(val: str) -> int | None:
+    return int(val) if val not in ("", "None", None) else None
+
+
+def load_existing_question_rows(csv_path: Path) -> list[QuestionEvalRow]:
+    if not csv_path.exists():
+        return []
+    rows: list[QuestionEvalRow] = []
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        for raw in csv.DictReader(fh):
+            rows.append(
+                QuestionEvalRow(
+                    scale=int(raw["scale"]),
+                    strategy=raw["strategy"],
+                    question_id=raw["question_id"],
+                    answerable=raw["answerable"].lower() == "true",
+                    gold_doc_id=raw["gold_doc_id"],
+                    gold_answer=raw["gold_answer"],
+                    retrieved_doc_ids=raw["retrieved_doc_ids"],
+                    recall_at_5=_opt_int(raw["recall_at_5"]),
+                    exact_match=_opt_int(raw["exact_match"]),
+                    llm_judge_pass=_opt_int(raw["llm_judge_pass"]),
+                    llm_judge_reason=raw["llm_judge_reason"],
+                    refused=int(raw["refused"]),
+                    correct_refusal=_opt_int(raw["correct_refusal"]),
+                    hallucinated=_opt_int(raw["hallucinated"]),
+                    retrieval_latency_ms=float(raw["retrieval_latency_ms"]),
+                    e2e_latency_ms=float(raw["e2e_latency_ms"]),
+                    model_answer=raw["model_answer"],
+                )
+            )
+    return rows
+
+
+def append_question_row(csv_path: Path, row: QuestionEvalRow) -> None:
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=QUESTION_FIELDNAMES)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(asdict(row))
+        fh.flush()
+
+
 def percentile_ms(values: list[float], pct: float) -> float:
     if not values:
         return 0.0
     return float(np.percentile(np.array(values, dtype=np.float64), pct))
+
+
+def summarize_rows(
+    *,
+    scale: int,
+    strategy: str,
+    num_chunks: int,
+    ingest_time_s: float,
+    rows: list[QuestionEvalRow],
+) -> SummaryRow:
+    recall_hits = [r.recall_at_5 for r in rows if r.answerable and r.recall_at_5 is not None]
+    exact_hits = [r.exact_match for r in rows if r.answerable and r.exact_match is not None]
+    judge_hits = [r.llm_judge_pass for r in rows if r.answerable and r.llm_judge_pass is not None]
+    refusal_hits = [r.correct_refusal for r in rows if not r.answerable and r.correct_refusal is not None]
+    ret_lats = [r.retrieval_latency_ms for r in rows]
+    e2e_lats = [r.e2e_latency_ms for r in rows]
+
+    recall_at_5 = float(np.mean(recall_hits)) if recall_hits else 0.0
+    exact_acc = float(np.mean(exact_hits)) if exact_hits else 0.0
+    judge_acc = float(np.mean(judge_hits)) if judge_hits else 0.0
+    refusal_acc = float(np.mean(refusal_hits)) if refusal_hits else 0.0
+    halluc_rate = 1.0 - refusal_acc if refusal_hits else 0.0
+
+    return SummaryRow(
+        scale=scale,
+        strategy=strategy,
+        num_chunks=num_chunks,
+        ingest_time_s=round(ingest_time_s, 2),
+        num_answerable=len(recall_hits),
+        num_unanswerable=len(refusal_hits),
+        recall_at_5=round(recall_at_5, 4),
+        answer_accuracy_exact=round(exact_acc, 4),
+        answer_accuracy_judge=round(judge_acc, 4),
+        refusal_accuracy=round(refusal_acc, 4),
+        hallucination_rate=round(halluc_rate, 4),
+        retrieval_p50_ms=round(percentile_ms(ret_lats, 50), 2),
+        retrieval_p95_ms=round(percentile_ms(ret_lats, 95), 2),
+        e2e_p50_ms=round(percentile_ms(e2e_lats, 50), 2),
+        e2e_p95_ms=round(percentile_ms(e2e_lats, 95), 2),
+        hardware=HARDWARE_NOTE,
+    )
 
 
 def evaluate_run(
@@ -147,41 +239,67 @@ def evaluate_run(
     settings: Settings,
     embedder: OllamaEmbedder,
     generator: OllamaGenerator,
+    results_dir: Path,
     skip_llm_judge: bool,
+    resume: bool,
 ) -> tuple[SummaryRow, list[QuestionEvalRow]]:
-    """Ingest one (scale, strategy) pair into a fresh collection and evaluate Q&A."""
+    """Ingest one (scale, strategy) pair into Qdrant and evaluate Q&A incrementally."""
     collection_name = f"rag_eval_{strategy}_{scale}"
+    per_q_path = results_dir / f"per_question_{strategy}_{scale}.csv"
+    ingest_meta_path = results_dir / f"ingest_{strategy}_{scale}.json"
+
     store = QdrantStore(
         url=settings.qdrant_url,
         collection_name=collection_name,
         upsert_batch_size=settings.upsert_batch_size,
     )
 
-    print(f"\n=== Evaluating scale={scale} docs | strategy={strategy} ===")
-    t_ingest = time.perf_counter()
-    num_chunks = ingest_documents(
-        docs,
-        embedder=embedder,
-        store=store,
-        settings=settings,
-        strategy=strategy,
-        recreate_collection=True,
+    print(f"\n=== Evaluating scale={scale} docs | strategy={strategy} ===", flush=True)
+
+    existing_rows: list[QuestionEvalRow] = []
+    completed_ids: set[str] = set()
+    if resume and per_q_path.exists():
+        existing_rows = load_existing_question_rows(per_q_path)
+        completed_ids = {r.question_id for r in existing_rows}
+        print(f"Resuming: found {len(existing_rows)}/{len(qa_pairs)} completed questions in {per_q_path.name}", flush=True)
+    elif per_q_path.exists():
+        per_q_path.unlink()
+
+    collection_ready = (
+        resume
+        and store.client.collection_exists(collection_name)
+        and store.count_points() >= len(docs)
+        and ingest_meta_path.exists()
     )
-    ingest_time_s = time.perf_counter() - t_ingest
-    print(f"Ingested {len(docs)} docs -> {num_chunks} chunks in {ingest_time_s:.2f}s")
+    if collection_ready:
+        meta = json.loads(ingest_meta_path.read_text(encoding="utf-8"))
+        num_chunks = int(meta["num_chunks"])
+        ingest_time_s = float(meta["ingest_time_s"])
+        print(f"Reusing existing collection {collection_name} ({num_chunks} chunks, recorded ingest={ingest_time_s:.2f}s)", flush=True)
+    else:
+        t_ingest = time.perf_counter()
+        num_chunks = ingest_documents(
+            docs,
+            embedder=embedder,
+            store=store,
+            settings=settings,
+            strategy=strategy,
+            recreate_collection=True,
+        )
+        ingest_time_s = time.perf_counter() - t_ingest
+        ingest_meta_path.write_text(
+            json.dumps({"scale": scale, "strategy": strategy, "num_chunks": num_chunks, "ingest_time_s": round(ingest_time_s, 2)}),
+            encoding="utf-8",
+        )
+        print(f"Ingested {len(docs)} docs -> {num_chunks} chunks in {ingest_time_s:.2f}s", flush=True)
 
     retriever = Retriever(embedder=embedder, store=store, default_top_k=settings.top_k)
-
-    rows: list[QuestionEvalRow] = []
-    retrieval_latencies: list[float] = []
-    e2e_latencies: list[float] = []
-
-    recall_hits: list[int] = []
-    exact_hits: list[int] = []
-    judge_hits: list[int] = []
-    refusal_hits: list[int] = []
+    rows: list[QuestionEvalRow] = list(existing_rows)
 
     for idx, qa in enumerate(qa_pairs, start=1):
+        if qa["question_id"] in completed_ids:
+            continue
+
         retrieval = retriever.retrieve(
             query=qa["question"],
             user_id=qa.get("eval_user", "admin"),
@@ -189,16 +307,11 @@ def evaluate_run(
         )
         gen = generator.generate(retrieval)
 
-        retrieval_latencies.append(gen.retrieval_latency_ms)
-        e2e_latencies.append(gen.e2e_latency_ms)
-
         if qa["answerable"]:
             gold_doc = str(qa["gold_doc_id"])
             gold_ans = str(qa["gold_answer"])
             hit_recall = int(gold_doc in gen.retrieved_doc_ids[:5])
             hit_exact = int(exact_contains_match(gold_ans, gen.answer))
-            recall_hits.append(hit_recall)
-            exact_hits.append(hit_exact)
 
             if skip_llm_judge:
                 judge_pass: int | None = None
@@ -211,94 +324,112 @@ def evaluate_run(
                 )
                 judge_pass = int(passed)
                 judge_reason = reason
-                judge_hits.append(judge_pass)
 
-            rows.append(
-                QuestionEvalRow(
-                    scale=scale,
-                    strategy=strategy,
-                    question_id=qa["question_id"],
-                    answerable=True,
-                    gold_doc_id=gold_doc,
-                    gold_answer=gold_ans,
-                    retrieved_doc_ids=",".join(gen.retrieved_doc_ids),
-                    recall_at_5=hit_recall,
-                    exact_match=hit_exact,
-                    llm_judge_pass=judge_pass,
-                    llm_judge_reason=judge_reason,
-                    refused=int(gen.refused),
-                    correct_refusal=None,
-                    hallucinated=None,
-                    retrieval_latency_ms=round(gen.retrieval_latency_ms, 2),
-                    e2e_latency_ms=round(gen.e2e_latency_ms, 2),
-                    model_answer=gen.answer,
-                )
+            row = QuestionEvalRow(
+                scale=scale,
+                strategy=strategy,
+                question_id=qa["question_id"],
+                answerable=True,
+                gold_doc_id=gold_doc,
+                gold_answer=gold_ans,
+                retrieved_doc_ids=",".join(gen.retrieved_doc_ids),
+                recall_at_5=hit_recall,
+                exact_match=hit_exact,
+                llm_judge_pass=judge_pass,
+                llm_judge_reason=judge_reason,
+                refused=int(gen.refused),
+                correct_refusal=None,
+                hallucinated=None,
+                retrieval_latency_ms=round(gen.retrieval_latency_ms, 2),
+                e2e_latency_ms=round(gen.e2e_latency_ms, 2),
+                model_answer=gen.answer,
             )
         else:
             correct_ref = int(gen.refused)
             halluc = int(not gen.refused)
-            refusal_hits.append(correct_ref)
-            rows.append(
-                QuestionEvalRow(
-                    scale=scale,
-                    strategy=strategy,
-                    question_id=qa["question_id"],
-                    answerable=False,
-                    gold_doc_id="",
-                    gold_answer="",
-                    retrieved_doc_ids=",".join(gen.retrieved_doc_ids),
-                    recall_at_5=None,
-                    exact_match=None,
-                    llm_judge_pass=None,
-                    llm_judge_reason="n/a (unanswerable)",
-                    refused=int(gen.refused),
-                    correct_refusal=correct_ref,
-                    hallucinated=halluc,
-                    retrieval_latency_ms=round(gen.retrieval_latency_ms, 2),
-                    e2e_latency_ms=round(gen.e2e_latency_ms, 2),
-                    model_answer=gen.answer,
-                )
+            row = QuestionEvalRow(
+                scale=scale,
+                strategy=strategy,
+                question_id=qa["question_id"],
+                answerable=False,
+                gold_doc_id="",
+                gold_answer="",
+                retrieved_doc_ids=",".join(gen.retrieved_doc_ids),
+                recall_at_5=None,
+                exact_match=None,
+                llm_judge_pass=None,
+                llm_judge_reason="n/a (unanswerable)",
+                refused=int(gen.refused),
+                correct_refusal=correct_ref,
+                hallucinated=halluc,
+                retrieval_latency_ms=round(gen.retrieval_latency_ms, 2),
+                e2e_latency_ms=round(gen.e2e_latency_ms, 2),
+                model_answer=gen.answer,
             )
 
-        if idx % 10 == 0 or idx == len(qa_pairs):
-            print(f"  Progress: {idx}/{len(qa_pairs)} questions evaluated")
+        rows.append(row)
+        append_question_row(per_q_path, row)
 
-    recall_at_5 = float(np.mean(recall_hits)) if recall_hits else 0.0
-    exact_acc = float(np.mean(exact_hits)) if exact_hits else 0.0
-    judge_acc = float(np.mean(judge_hits)) if judge_hits else 0.0
-    refusal_acc = float(np.mean(refusal_hits)) if refusal_hits else 0.0
-    halluc_rate = 1.0 - refusal_acc if refusal_hits else 0.0
+        if idx % 5 == 0 or idx == len(qa_pairs):
+            print(
+                f"  Progress: {len(rows)}/{len(qa_pairs)} "
+                f"(last={qa['question_id']} ret={gen.retrieval_latency_ms:.0f}ms e2e={gen.e2e_latency_ms/1000:.1f}s)",
+                flush=True,
+            )
 
-    summary = SummaryRow(
+    summary = summarize_rows(
         scale=scale,
         strategy=strategy,
         num_chunks=num_chunks,
-        ingest_time_s=round(ingest_time_s, 2),
-        num_answerable=len(recall_hits),
-        num_unanswerable=len(refusal_hits),
-        recall_at_5=round(recall_at_5, 4),
-        answer_accuracy_exact=round(exact_acc, 4),
-        answer_accuracy_judge=round(judge_acc, 4),
-        refusal_accuracy=round(refusal_acc, 4),
-        hallucination_rate=round(halluc_rate, 4),
-        retrieval_p50_ms=round(percentile_ms(retrieval_latencies, 50), 2),
-        retrieval_p95_ms=round(percentile_ms(retrieval_latencies, 95), 2),
-        e2e_p50_ms=round(percentile_ms(e2e_latencies, 50), 2),
-        e2e_p95_ms=round(percentile_ms(e2e_latencies, 95), 2),
-        hardware=HARDWARE_NOTE,
+        ingest_time_s=ingest_time_s,
+        rows=rows,
+    )
+    print(
+        f"  Done scale={scale} strategy={strategy}: "
+        f"Recall@5={summary.recall_at_5*100:.1f}% Exact={summary.answer_accuracy_exact*100:.1f}% "
+        f"Judge={summary.answer_accuracy_judge*100:.1f}% Halluc={summary.hallucination_rate*100:.1f}% "
+        f"RetP95={summary.retrieval_p95_ms:.1f}ms E2EP95={summary.e2e_p95_ms/1000:.1f}s",
+        flush=True,
     )
     return summary, rows
 
 
-def write_csv(path: Path, rows: list[Any]) -> None:
+def write_summary_csv(path: Path, rows: list[SummaryRow]) -> None:
     if not rows:
         return
-    fieldnames = list(asdict(rows[0]).keys())
     with path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer = csv.DictWriter(fh, fieldnames=SUMMARY_FIELDNAMES)
         writer.writeheader()
         for row in rows:
             writer.writerow(asdict(row))
+
+
+def load_summary_csv(path: Path) -> dict[tuple[int, str], SummaryRow]:
+    if not path.exists():
+        return {}
+    out: dict[tuple[int, str], SummaryRow] = {}
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            key = (int(row["scale"]), row["strategy"])
+            out[key] = SummaryRow(
+                scale=int(row["scale"]),
+                strategy=row["strategy"],
+                num_chunks=int(row["num_chunks"]),
+                ingest_time_s=float(row["ingest_time_s"]),
+                num_answerable=int(row["num_answerable"]),
+                num_unanswerable=int(row["num_unanswerable"]),
+                recall_at_5=float(row["recall_at_5"]),
+                answer_accuracy_exact=float(row["answer_accuracy_exact"]),
+                answer_accuracy_judge=float(row["answer_accuracy_judge"]),
+                refusal_accuracy=float(row["refusal_accuracy"]),
+                hallucination_rate=float(row["hallucination_rate"]),
+                retrieval_p50_ms=float(row["retrieval_p50_ms"]),
+                retrieval_p95_ms=float(row["retrieval_p95_ms"]),
+                e2e_p50_ms=float(row["e2e_p50_ms"]),
+                e2e_p95_ms=float(row["e2e_p95_ms"]),
+                hardware=row["hardware"],
+            )
+    return out
 
 
 def plot_charts(summaries: list[SummaryRow], results_dir: Path) -> None:
@@ -309,7 +440,6 @@ def plot_charts(summaries: list[SummaryRow], results_dir: Path) -> None:
     strategies = sorted({s.strategy for s in summaries})
     colors = {"fixed": "#2563eb", "semantic": "#d97706"}
 
-    # Chart 1: Recall@5 and Hallucination Rate vs. Scale
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     for strat in strategies:
         subset = sorted([s for s in summaries if s.strategy == strat], key=lambda x: x.scale)
@@ -350,7 +480,6 @@ def plot_charts(summaries: list[SummaryRow], results_dir: Path) -> None:
     fig.savefig(results_dir / "recall_and_hallucination_vs_scale.png", dpi=150)
     plt.close(fig)
 
-    # Chart 2: Retrieval p95 and End-to-End p95 Latency vs. Scale
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
     for strat in strategies:
         subset = sorted([s for s in summaries if s.strategy == strat], key=lambda x: x.scale)
@@ -439,6 +568,16 @@ def parse_args() -> argparse.Namespace:
         help="Directory where CSVs, metadata JSON, and PNG charts are written.",
     )
     parser.add_argument(
+        "--merge-existing",
+        action="store_true",
+        help="Merge new (scale, strategy) rows into existing results/summary.csv.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing per_question_*.csv rows and Qdrant collections.",
+    )
+    parser.add_argument(
         "--skip-llm-judge",
         action="store_true",
         help="Skip local Qwen LLM-as-judge grading (faster smoke runs).",
@@ -450,15 +589,15 @@ def main() -> None:
     args = parse_args()
     settings = get_settings()
     args.results_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = args.results_dir / "summary.csv"
 
     qa_path = args.data_dir / "qa_pairs.jsonl"
     if not qa_path.exists():
-        raise FileNotFoundError(
-            f"Missing {qa_path}. Run scripts/generate_dataset.py first."
-        )
+        raise FileNotFoundError(f"Missing {qa_path}. Run scripts/generate_dataset.py first.")
     qa_pairs = load_qa_pairs(qa_path, limit=args.limit)
 
-    summaries: list[SummaryRow] = []
+    merged_by_key = load_summary_csv(summary_path) if args.merge_existing else {}
+
     with (
         OllamaEmbedder(
             ollama_host=settings.ollama_host,
@@ -480,7 +619,7 @@ def main() -> None:
                         f"Missing {corpus_path}. Run scripts/generate_dataset.py first."
                     )
                 docs = load_documents(corpus_path)
-                summary, per_q_rows = evaluate_run(
+                summary, _ = evaluate_run(
                     scale=scale,
                     strategy=strategy,
                     docs=docs,
@@ -488,17 +627,16 @@ def main() -> None:
                     settings=settings,
                     embedder=embedder,
                     generator=generator,
+                    results_dir=args.results_dir,
                     skip_llm_judge=args.skip_llm_judge,
+                    resume=args.resume,
                 )
-                summaries.append(summary)
-                write_csv(
-                    args.results_dir / f"per_question_{strategy}_{scale}.csv",
-                    per_q_rows,
-                )
+                merged_by_key[(summary.scale, summary.strategy)] = summary
+                all_summaries = sorted(merged_by_key.values(), key=lambda r: (r.strategy, r.scale))
+                write_summary_csv(summary_path, all_summaries)
+                plot_charts(all_summaries, args.results_dir)
 
-    write_csv(args.results_dir / "summary.csv", summaries)
-    plot_charts(summaries, args.results_dir)
-
+    all_summaries = sorted(merged_by_key.values(), key=lambda r: (r.strategy, r.scale))
     metadata = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "hardware_note": HARDWARE_NOTE,
@@ -507,16 +645,16 @@ def main() -> None:
         "cpu_count": os.cpu_count(),
         "llm_model": settings.llm_model,
         "embed_model": settings.embed_model,
-        "scales": args.scales,
-        "strategies": args.strategies,
+        "scales": sorted({s.scale for s in all_summaries}),
+        "strategies": sorted({s.strategy for s in all_summaries}),
         "question_limit": args.limit,
     }
     (args.results_dir / "run_metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
 
-    print_summary_table(summaries)
-    print(f"\nSaved CSVs, metadata, and PNG charts to {args.results_dir}")
+    print_summary_table(all_summaries)
+    print(f"\nSaved CSVs, metadata, and PNG charts to {args.results_dir}", flush=True)
 
 
 if __name__ == "__main__":

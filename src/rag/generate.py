@@ -25,7 +25,7 @@ RULES:
 2. Do NOT use outside knowledge, do NOT guess, and do NOT extrapolate.
 3. If the Context does not contain enough information to answer the question with certainty, respond with the EXACT string:
 {REFUSAL_STRING}
-4. When you can answer, be concise, quote exact names/codes/dates/numbers from the Context, and cite the doc_id in square brackets like [doc_0001]."""
+4. When you can answer, reply in ONE short sentence (under 20 words) quoting the exact name/code/date/number from the Context and citing [doc_id]."""
 
 JUDGE_SYSTEM_PROMPT = """You are a strict grading judge for a RAG evaluation benchmark.
 Compare the Model Answer against the Gold Answer for the given Question.
@@ -82,7 +82,13 @@ class OllamaGenerator:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def _chat(self, system_prompt: str, user_prompt: str) -> str:
+    def _chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        num_predict: int = 64,
+        num_ctx: int = 2048,
+    ) -> str:
         """Send a deterministic (temperature=0) non-streaming chat request to Ollama."""
         url = f"{self.ollama_host}/api/chat"
         response = self._client.post(
@@ -90,7 +96,7 @@ class OllamaGenerator:
             json={
                 "model": self.model,
                 "stream": False,
-                "options": {"temperature": 0.0},
+                "options": {"temperature": 0.0, "num_predict": num_predict, "num_ctx": num_ctx},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
@@ -157,6 +163,6 @@ class OllamaGenerator:
             f"Model Answer: {model_answer}\n"
             "Verdict:"
         )
-        verdict = self._chat(JUDGE_SYSTEM_PROMPT, user_prompt)
+        verdict = self._chat(JUDGE_SYSTEM_PROMPT, user_prompt, num_predict=24, num_ctx=2048)
         passed = verdict.upper().startswith("PASS")
         return passed, verdict
