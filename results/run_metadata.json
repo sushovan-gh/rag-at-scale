@@ -1,0 +1,16 @@
+{
+  "timestamp_utc": "2026-12-26T18:11:27.783189+00:00",
+  "hardware_note": "CPU-only (8-core Xeon, 15 GB RAM, no GPU)",
+  "python_version": "3.13.5",
+  "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+  "cpu_count": 8,
+  "llm_model": "qwen2.5:7b-instruct",
+  "embed_model": "nomic-embed-text",
+  "scales": [
+    100
+  ],
+  "strategies": [
+    "fixed"
+  ],
+  "question_limit": null
+}
