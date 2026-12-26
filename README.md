@@ -1,4 +1,6 @@
-# 01 — RAG at Scale
+# RAG at Scale
+
+![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white) ![Ollama](https://img.shields.io/badge/Ollama-Local%20LLM-000000?logo=ollama&logoColor=white) ![Qdrant](https://img.shields.io/badge/Qdrant-v1.21.0-DC244C) ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white) ![uv](https://img.shields.io/badge/uv-Package%20Manager-DE5FE9) ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white) ![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
 "Chat with your PDFs" built to break at scale — 100% local and open-source using **Ollama** (`qwen2.5:7b-instruct` + `nomic-embed-text`) and **Qdrant** (`v1.21.0`).
 
@@ -152,3 +154,7 @@ python scripts/benchmark_ingest_batching.py --scale 1000 --limit 1000 --batch-si
 ```bash
 PYTHONPATH=src uvicorn rag.api:app --host 0.0.0.0 --port 8000
 ```
+
+## License
+
+[MIT](./LICENSE)
