@@ -1,0 +1,3 @@
+scale,strategy,num_chunks,avg_chunks_per_doc,ingest_time_s,dense_recall_at_5,hybrid_k50_recall_at_5,retrieval_p50_ms,retrieval_p95_ms
+1000,fixed,1000,1.0,733.15,0.975,1.0,57.66,924.75
+1000,semantic,9040,9.04,3396.8,1.0,1.0,93.14,961.72
