@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import Callable, Protocol
+from collections.abc import Callable
+from typing import Protocol
 
 from rag.acl import normalize_allowed_users
 from rag.config import ChunkStrategy

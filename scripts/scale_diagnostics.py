@@ -142,7 +142,7 @@ def benchmark_hybrid_rerank(
     missed_before: list[str] = []
     recovered: list[str] = []
 
-    for qa, qv in zip(qa_answerable, query_vectors):
+    for qa, qv in zip(qa_answerable, query_vectors, strict=True):
         gold = str(qa["gold_doc_id"])
         user = qa.get("eval_user", "admin")
 
@@ -202,7 +202,7 @@ def main() -> None:
 
     with OllamaEmbedder(settings.ollama_host, settings.embed_model, timeout_s=settings.http_timeout_s) as emb:
         all_vecs = emb.embed_texts([q["question"] for q in qa_all])
-        ans_vecs = [v for q, v in zip(qa_all, all_vecs) if q["answerable"]]
+        ans_vecs = [v for q, v in zip(qa_all, all_vecs, strict=True) if q["answerable"]]
 
     store = QdrantStore(url=settings.qdrant_url, collection_name=collection)
     payload_res = benchmark_payload_index(store.client, collection, all_vecs)

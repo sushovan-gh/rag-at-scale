@@ -12,8 +12,9 @@ Why pre-filtering inside Qdrant (and never post-filtering in Python):
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 VALID_USERS: frozenset[str] = frozenset({"alice", "bob", "admin"})
 ADMIN_USER: str = "admin"

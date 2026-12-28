@@ -9,7 +9,7 @@ Why call Ollama directly over HTTP with `httpx`:
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from collections.abc import Sequence
 
 import httpx
 
@@ -26,7 +26,7 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     dot = 0.0
     norm_a = 0.0
     norm_b = 0.0
-    for a, b in zip(vec_a, vec_b):
+    for a, b in zip(vec_a, vec_b, strict=True):
         dot += a * b
         norm_a += a * a
         norm_b += b * b
@@ -54,7 +54,7 @@ class OllamaEmbedder:
         """Close the underlying HTTP connection pool."""
         self._client.close()
 
-    def __enter__(self) -> "OllamaEmbedder":
+    def __enter__(self) -> OllamaEmbedder:
         return self
 
     def __exit__(self, *_: object) -> None:

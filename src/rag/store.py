@@ -9,7 +9,7 @@ Why keyword payload indexes on `allowed_users` and `doc_id`:
 
 from __future__ import annotations
 
-from typing import Sequence
+from collections.abc import Sequence
 
 from qdrant_client import QdrantClient, models
 
@@ -98,7 +98,7 @@ class QdrantStore:
                         "token_count": chunk.token_count,
                     },
                 )
-                for chunk, vec in zip(batch_chunks, batch_vecs)
+                for chunk, vec in zip(batch_chunks, batch_vecs, strict=True)
             ]
             self.client.upsert(
                 collection_name=self.collection_name,

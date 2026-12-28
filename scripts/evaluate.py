@@ -20,7 +20,7 @@ import re
 import sys
 import time
 from dataclasses import asdict, dataclass, fields
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -638,7 +638,7 @@ def main() -> None:
 
     all_summaries = sorted(merged_by_key.values(), key=lambda r: (r.strategy, r.scale))
     metadata = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "hardware_note": HARDWARE_NOTE,
         "python_version": platform.python_version(),
         "platform": platform.platform(),

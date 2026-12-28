@@ -7,9 +7,9 @@ Why pypdf:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
-from typing import Sequence
 
 from pypdf import PdfReader
 

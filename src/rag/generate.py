@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Sequence
+from collections.abc import Sequence
 
 import httpx
 
@@ -76,7 +76,7 @@ class OllamaGenerator:
         """Close the underlying HTTP connection pool."""
         self._client.close()
 
-    def __enter__(self) -> "OllamaGenerator":
+    def __enter__(self) -> OllamaGenerator:
         return self
 
     def __exit__(self, *_: object) -> None:

@@ -7,8 +7,9 @@ Why require `user_id` on every query and ingest request:
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
@@ -143,11 +144,11 @@ def ingest_text_endpoint(req: TextIngestRequest) -> IngestResponse:
 
 @app.post("/ingest/pdf", response_model=IngestResponse)
 async def ingest_pdf_endpoint(
-    file: UploadFile = File(...),
-    doc_id: str = Form(...),
-    owner_id: str = Form(...),
-    allowed_users: str = Form(..., description="Comma-separated user IDs, e.g. 'alice,admin'"),
-    strategy: ChunkStrategy | None = Form(default=None),
+    file: Annotated[UploadFile, File(...)],
+    doc_id: Annotated[str, Form(...)],
+    owner_id: Annotated[str, Form(...)],
+    allowed_users: Annotated[str, Form(..., description="Comma-separated user IDs, e.g. 'alice,admin'")],
+    strategy: Annotated[ChunkStrategy | None, Form()] = None,
 ) -> IngestResponse:
     """Ingest a PDF upload with document-level ACL metadata."""
     try:
