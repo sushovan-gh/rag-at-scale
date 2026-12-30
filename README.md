@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/sushovan-gh/rag-at-scale/actions/workflows/ci.yml/badge.svg)](https://github.com/sushovan-gh/rag-at-scale/actions/workflows/ci.yml) ![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white) ![Ollama](https://img.shields.io/badge/Ollama-Local%20LLM-000000?logo=ollama&logoColor=white) ![Qdrant](https://img.shields.io/badge/Qdrant-v1.21.0-DC244C) ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white) ![uv](https://img.shields.io/badge/uv-Package%20Manager-DE5FE9) ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white) ![License: MIT](https://img.shields.io/badge/License-MIT-green)
 
-> Part of my [AI Engineering Portfolio](https://github.com/sushovan-gh/ai-engineering-portfolio).
+> Part of my [AI engineering portfolio](https://github.com/sushovan-gh).
 
 "Chat with your PDFs" built to break at scale — 100% local and open-source using **Ollama** (`qwen2.5:7b-instruct` + `nomic-embed-text`) and **Qdrant** (`v1.21.0`).
 
